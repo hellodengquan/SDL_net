@@ -2824,3 +2824,274 @@ int NET_WaitUntilInputAvailable(void **vsockets, int numsockets, int timeoutms)
 
     return retval;
 }
+
+/* Action frame serialization ... */
+
+/* The two byte big-endian length that prefixes every action body. */
+#define ACTIONFRAME_LENGTH_BYTES 2
+
+struct NET_ActionFrameDecoder
+{
+    Uint8 *bytes;      /* retained bytes that belong to an unfinished frame */
+    int size;          /* number of valid bytes */
+    int capacity;      /* allocated size of bytes */
+    int offset;        /* first not-yet-decoded byte */
+};
+
+static int EncodeActionSequence(Uint32 sequence, Uint8 *buf, int buflen)
+{
+    int n = 0;
+
+    do {
+        Uint8 byte = (Uint8)(sequence & 0x7F);
+        sequence >>= 7;
+        if (sequence != 0) {
+            byte |= 0x80;
+        }
+        if (n >= buflen) {
+            return -1;
+        }
+        buf[n++] = byte;
+    } while (sequence != 0);
+
+    return n;
+}
+
+int NET_GetEncodedActionFrameSize(Uint32 sequence, int payload_size)
+{
+    Uint8 scratch[5]; /* a 32-bit number needs at most five bytes */
+    int sequence_size;
+
+    if (payload_size < 0) {
+        return SDL_InvalidParamError("payload_size");
+    }
+
+    sequence_size = EncodeActionSequence(sequence, scratch, sizeof (scratch));
+    if (sequence_size < 0) {
+        return 0;
+    }
+
+    if (payload_size > NET_ACTIONFRAME_MAX_BODY - sequence_size) {
+        SDL_SetError("Action body of %d bytes exceeds the maximum of %d",
+                     sequence_size + payload_size, NET_ACTIONFRAME_MAX_BODY);
+        return 0;
+    }
+
+    return ACTIONFRAME_LENGTH_BYTES + sequence_size + payload_size;
+}
+
+int NET_EncodeActionFrame(Uint32 sequence, const void *payload, int payload_size, void *buf, int buflen)
+{
+    Uint8 *out = (Uint8 *) buf;
+    int frame_size;
+    int sequence_size;
+
+    if (buf == NULL) {
+        return SDL_InvalidParamError("buf");
+    } else if (buflen < 0) {
+        return SDL_InvalidParamError("buflen");
+    }
+
+    frame_size = NET_GetEncodedActionFrameSize(sequence, payload_size);
+    if (frame_size == 0) {
+        return 0; /* SDL_GetError() already has the reason */
+    } else if (buflen < frame_size) {
+        return SDL_SetError("Buffer of %d bytes cannot hold a frame of %d bytes", buflen, frame_size);
+    }
+
+    out[0] = (Uint8)(((frame_size - ACTIONFRAME_LENGTH_BYTES) >> 8) & 0xFF);
+    out[1] = (Uint8)((frame_size - ACTIONFRAME_LENGTH_BYTES) & 0xFF);
+
+    sequence_size = EncodeActionSequence(sequence, out + ACTIONFRAME_LENGTH_BYTES, buflen - ACTIONFRAME_LENGTH_BYTES);
+    if (sequence_size < 0) {
+        return 0;
+    }
+
+    if ((payload_size > 0) && (payload != NULL)) {
+        SDL_memcpy(out + ACTIONFRAME_LENGTH_BYTES + sequence_size, payload, (size_t) payload_size);
+    }
+
+    return frame_size;
+}
+
+NET_ActionFrameDecoder * NET_CreateActionFrameDecoder(void)
+{
+    NET_ActionFrameDecoder *decoder = (NET_ActionFrameDecoder *) SDL_malloc(sizeof (*decoder));
+
+    if (decoder == NULL) {
+        return NULL;
+    }
+
+    decoder->bytes = NULL;
+    decoder->size = 0;
+    decoder->capacity = 0;
+    decoder->offset = 0;
+    return decoder;
+}
+
+void NET_DestroyActionFrameDecoder(NET_ActionFrameDecoder *decoder)
+{
+    if (decoder != NULL) {
+        SDL_free(decoder->bytes);
+        SDL_free(decoder);
+    }
+}
+
+/*
+ * Decode a single frame that lives entirely within buf[0..buflen-1].
+ *
+ * On success NET_ACTIONFRAME_FRAME is returned, out is filled in, and
+ * *consumed receives the number of bytes the frame occupied. On a rejected
+ * frame the frame is skipped the same way and the matching error result is
+ * returned. NET_ACTIONFRAME_INCOMPLETE means the frame runs past the end of
+ * the buffer and the caller must retain the whole buffer for another try.
+ */
+static NET_ActionFrameResult DecodeOneActionFrame(const Uint8 *buf, int buflen, NET_ActionFrame *out, int *consumed)
+{
+    Uint16 body_length;
+    const Uint8 *body;
+    const Uint8 *p;
+    const Uint8 *end;
+    Uint32 sequence = 0;
+    int shift = 0;
+    int payload_size;
+    NET_ActionFrameResult result = NET_ACTIONFRAME_FRAME;
+
+    if (buflen < ACTIONFRAME_LENGTH_BYTES) {
+        return NET_ACTIONFRAME_INCOMPLETE;
+    }
+
+    body_length = (Uint16)(((Uint16)buf[0] << 8) | (Uint16)buf[1]);
+    *consumed = ACTIONFRAME_LENGTH_BYTES + (int) body_length;
+    if (*consumed > buflen) {
+        /* The declared body is not fully here yet. */
+        return NET_ACTIONFRAME_INCOMPLETE;
+    }
+
+    body = buf + ACTIONFRAME_LENGTH_BYTES;
+    end = body + body_length;
+    p = body;
+
+    if (body_length == 0) {
+        /* There is no room for even a single sequence byte. */
+        result = NET_ACTIONFRAME_LENGTH_ERROR;
+    }
+
+    while ((result == NET_ACTIONFRAME_FRAME) && (p < end)) {
+        Uint8 byte = *p++;
+
+        if (shift < 32) {
+            sequence |= (Uint32)(byte & 0x7F) << shift;
+        }
+        shift += 7;
+
+        if ((byte & 0x80) == 0) {
+            break;
+        }
+
+        if (p >= end) {
+            /* The sequence number runs past the end of its own frame. */
+            result = NET_ACTIONFRAME_LENGTH_ERROR;
+        } else if (shift >= 32) {
+            /* Another byte follows, so the number cannot fit in 32 bits. */
+            result = NET_ACTIONFRAME_SEQUENCE_ERROR;
+        }
+    }
+
+    if (result == NET_ACTIONFRAME_FRAME) {
+        if ((p == end) && (body[body_length - 1] & 0x80)) {
+            /* The final body byte promised another one that never came. */
+            result = NET_ACTIONFRAME_LENGTH_ERROR;
+        }
+    }
+
+    if (result == NET_ACTIONFRAME_FRAME) {
+        payload_size = (int)(end - p);
+        out->sequence = sequence;
+        out->payload = p;
+        out->payload_size = payload_size;
+        out->frame = buf;
+        out->frame_size = *consumed;
+    } else {
+        out->sequence = 0;
+        out->payload = NULL;
+        out->payload_size = 0;
+        out->frame = buf;
+        out->frame_size = *consumed;
+    }
+
+    return result;
+}
+
+NET_ActionFrameResult NET_DecodeActionFrame(NET_ActionFrameDecoder *decoder, const void *data, int datalen, NET_ActionFrame *out)
+{
+    const Uint8 *in = (const Uint8 *) data;
+    const Uint8 *frame_start;
+    int available;
+    NET_ActionFrameResult result;
+    int consumed;
+
+    if (out != NULL) {
+        SDL_zerop(out);
+    }
+
+    if (decoder == NULL) {
+        SDL_InvalidParamError("decoder");
+        return NET_ACTIONFRAME_ERROR;
+    } else if (out == NULL) {
+        SDL_InvalidParamError("out");
+        return NET_ACTIONFRAME_ERROR;
+    } else if (datalen < 0) {
+        SDL_InvalidParamError("datalen");
+        return NET_ACTIONFRAME_ERROR;
+    } else if ((datalen > 0) && (in == NULL)) {
+        SDL_InvalidParamError("data");
+        return NET_ACTIONFRAME_ERROR;
+    }
+
+    /* Compact the retained bytes around the unread tail. */
+    if (decoder->offset > 0) {
+        decoder->size -= decoder->offset;
+        if (decoder->size > 0) {
+            SDL_memmove(decoder->bytes, decoder->bytes + decoder->offset, (size_t) decoder->size);
+        }
+        decoder->offset = 0;
+    }
+
+    /* Append the new bytes. */
+    if (datalen > 0) {
+        const int new_size = decoder->size + datalen;
+
+        if ((new_size < decoder->size) || (new_size > SDL_MAX_SINT32)) {
+            SDL_SetError("Action frame input is too large");
+            return NET_ACTIONFRAME_ERROR;
+        } else if (new_size > decoder->capacity) {
+            Uint8 *grown = (Uint8 *) SDL_realloc(decoder->bytes, (size_t) new_size);
+
+            if (grown == NULL) {
+                return NET_ACTIONFRAME_ERROR;
+            }
+            decoder->bytes = grown;
+            decoder->capacity = new_size;
+        }
+        SDL_memcpy(decoder->bytes + decoder->size, in, (size_t) datalen);
+        decoder->size = new_size;
+    }
+
+    if (decoder->size == 0) {
+        return NET_ACTIONFRAME_INCOMPLETE;
+    }
+
+    frame_start = decoder->bytes + decoder->offset;
+    available = decoder->size - decoder->offset;
+    result = DecodeOneActionFrame(frame_start, available, out, &consumed);
+
+    if (result == NET_ACTIONFRAME_INCOMPLETE) {
+        /* The unfinished frame stays in the decoder for the next call. */
+        return result;
+    }
+
+    /* Advance over the decoded (or rejected and skipped) frame. */
+    decoder->offset += consumed;
+    return result;
+}

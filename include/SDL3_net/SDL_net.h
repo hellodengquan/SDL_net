@@ -1596,6 +1596,187 @@ extern SDL_DECLSPEC void SDLCALL NET_DestroyDatagramSocket(NET_DatagramSocket *s
  */
 extern SDL_DECLSPEC int SDLCALL NET_WaitUntilInputAvailable(void **vsockets, int numsockets, Sint32 timeout);
 
+/* Action frame serialization ... */
+
+/*
+ * Action frames are the shared binary record used by both input replay and
+ * live spectating, so a recorded byte stream can be sent to a spectator
+ * unchanged.
+ *
+ * A frame on the wire looks like this:
+ *
+ *  - A two byte, big-endian (network byte order) unsigned length, counting
+ *    only the action body that follows it (not these two bytes).
+ *  - The action body: an unsigned variable-length sequence number, followed by
+ *    however many payload bytes belong to the action.
+ *
+ * The sequence number is encoded least-significant seven bits first. Each
+ * byte carries seven bits of the number in its low bits; the high bit is set
+ * on every byte except the last one. Sequence numbers are limited to 32 bits,
+ * so an encoding uses at most five bytes.
+ */
+
+/**
+ * The largest length, in bytes, an action body may have.
+ *
+ * The frame length is an unsigned 16-bit value, so the body (the variable
+ * length sequence number plus the action payload) cannot exceed 65535 bytes.
+ *
+ * \since This macro is available since SDL_net 3.0.0.
+ */
+#define NET_ACTIONFRAME_MAX_BODY 65535
+
+/**
+ * The outcome of a call to NET_DecodeActionFrame().
+ *
+ * \since This enum is available since SDL_net 3.0.0.
+ */
+typedef enum NET_ActionFrameResult
+{
+    NET_ACTIONFRAME_ERROR = -2,       /**< A bad argument was passed; call SDL_GetError() for details. */
+    NET_ACTIONFRAME_LENGTH_ERROR = -1, /**< A frame was rejected because its body cannot hold a valid sequence number (an empty body, or the sequence number runs past the body's end). The bad frame is skipped. */
+    NET_ACTIONFRAME_SEQUENCE_ERROR = 0, /**< A frame was rejected because its sequence number does not fit in 32 bits. The bad frame is skipped. */
+    NET_ACTIONFRAME_INCOMPLETE = 1,   /**< Not enough bytes have arrived yet; the partial frame is retained for the next call. */
+    NET_ACTIONFRAME_FRAME = 2         /**< A complete action frame was decoded. */
+} NET_ActionFrameResult;
+
+/**
+ * A decoded action frame.
+ *
+ * The pointers reference the decoder's internal storage and stay valid until
+ * the next call to NET_DecodeActionFrame() on the same decoder. The frame
+ * data is reported in its original on-wire form so it can be passed on to a
+ * spectator without re-encoding.
+ *
+ * \since This struct is available since SDL_net 3.0.0.
+ */
+typedef struct NET_ActionFrame
+{
+    Uint32 sequence;       /**< The action's sequence number. */
+    const void *payload;   /**< The action's payload, following the sequence number. */
+    int payload_size;      /**< The number of bytes in `payload`. */
+    const void *frame;     /**< The complete frame, beginning with the two byte length. */
+    int frame_size;        /**< The total size of `frame`, including the two byte length. */
+} NET_ActionFrame;
+
+/**
+ * An opaque, stateful action frame decoder.
+ *
+ * Feed it the bytes read from a stream with NET_DecodeActionFrame(); it keeps
+ * any bytes belonging to a frame that has not fully arrived yet, so frames
+ * split across reads and several frames concatenated in one read are both
+ * handled correctly.
+ */
+typedef struct NET_ActionFrameDecoder NET_ActionFrameDecoder;
+
+
+/**
+ * Calculate the encoded size of an action frame.
+ *
+ * This is the number of bytes NET_EncodeActionFrame() would write for the
+ * given arguments: the two byte length, the variable length sequence number,
+ * and the payload.
+ *
+ * \param sequence the action's sequence number.
+ * \param payload_size the number of payload bytes that follow the sequence
+ *                     number, may be zero.
+ * \returns the frame size in bytes, or zero if the body would exceed
+ *          NET_ACTIONFRAME_MAX_BODY; call SDL_GetError() for details.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL_net 3.0.0.
+ *
+ * \sa NET_EncodeActionFrame
+ */
+extern SDL_DECLSPEC int SDLCALL NET_GetEncodedActionFrameSize(Uint32 sequence, int payload_size);
+
+/**
+ * Encode an action frame into a buffer.
+ *
+ * The frame is written as a two byte big-endian body length, followed by the
+ * action body: the variable length sequence number and then the payload bytes
+ * verbatim.
+ *
+ * \param sequence the action's sequence number.
+ * \param payload the action's payload bytes, may be NULL if `payload_size` is
+ *                zero.
+ * \param payload_size the number of bytes in `payload`, may be zero.
+ * \param buf the buffer to write the frame into.
+ * \param buflen the size of `buf` in bytes.
+ * \returns the number of bytes written, or zero on failure; call
+ *          SDL_GetError() for details.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL_net 3.0.0.
+ *
+ * \sa NET_GetEncodedActionFrameSize
+ * \sa NET_DecodeActionFrame
+ */
+extern SDL_DECLSPEC int SDLCALL NET_EncodeActionFrame(Uint32 sequence, const void *payload, int payload_size, void *buf, int buflen);
+
+/**
+ * Create an action frame decoder.
+ *
+ * \returns a new decoder, or NULL on failure; call SDL_GetError() for
+ *          details.
+ *
+ * \threadsafety A decoder may only be used by one thread at a time.
+ *
+ * \since This function is available since SDL_net 3.0.0.
+ *
+ * \sa NET_DestroyActionFrameDecoder
+ */
+extern SDL_DECLSPEC NET_ActionFrameDecoder * SDLCALL NET_CreateActionFrameDecoder(void);
+
+/**
+ * Dispose of an action frame decoder.
+ *
+ * \param decoder the decoder to destroy, may be NULL.
+ *
+ * \threadsafety A decoder may only be used by one thread at a time.
+ *
+ * \since This function is available since SDL_net 3.0.0.
+ *
+ * \sa NET_CreateActionFrameDecoder
+ */
+extern SDL_DECLSPEC void SDLCALL NET_DestroyActionFrameDecoder(NET_ActionFrameDecoder *decoder);
+
+/**
+ * Decode one action frame from a byte stream.
+ *
+ * The bytes passed in may contain part of a frame, one whole frame, or
+ * several frames concatenated. Bytes that belong to a frame not yet complete
+ * are retained inside the decoder and combined with the bytes given on the
+ * next call, so stream data may be passed straight from a socket.
+ *
+ * On success, `out` describes the decoded frame and also points at the
+ * original frame bytes, which can be forwarded to a spectator unchanged. The
+ * pointers remain valid until the next call to this function on `decoder`.
+ *
+ * When a frame is rejected, it is skipped and decoding resumes at the next
+ * frame, since the frame length is known. A truncated frame, whose bytes have
+ * simply not arrived yet, is retained instead and reported as
+ * NET_ACTIONFRAME_INCOMPLETE.
+ *
+ * \param decoder the decoder to feed.
+ * \param data the bytes received from the stream, may be NULL if `datalen` is
+ *             zero.
+ * \param datalen the number of bytes in `data`.
+ * \param out a pointer filled in with the decoded frame.
+ * \returns a NET_ActionFrameResult value.
+ *
+ * \threadsafety A decoder may only be used by one thread at a time.
+ *
+ * \since This function is available since SDL_net 3.0.0.
+ *
+ * \sa NET_CreateActionFrameDecoder
+ * \sa NET_ActionFrameResult
+ * \sa NET_EncodeActionFrame
+ */
+extern SDL_DECLSPEC NET_ActionFrameResult SDLCALL NET_DecodeActionFrame(NET_ActionFrameDecoder *decoder, const void *data, int datalen, NET_ActionFrame *out);
+
 /* Ends C function definitions when using C++ */
 #ifdef __cplusplus
 }

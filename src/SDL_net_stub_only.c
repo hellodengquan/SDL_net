@@ -56,4 +56,9 @@ void NET_DestroyDatagram(NET_Datagram *dgram) {}
 void NET_SimulateDatagramPacketLoss(NET_DatagramSocket *sock, int percent_loss) {}
 void NET_DestroyDatagramSocket(NET_DatagramSocket *sock) {}
 int NET_WaitUntilInputAvailable(void **vsockets, int numsockets, Sint32 timeout) { SDL_Unsupported(); return -1; }
+int NET_GetEncodedActionFrameSize(Uint32 sequence, int payload_size) { SDL_Unsupported(); return 0; }
+int NET_EncodeActionFrame(Uint32 sequence, const void *payload, int payload_size, void *buf, int buflen) { SDL_Unsupported(); return 0; }
+NET_ActionFrameDecoder * NET_CreateActionFrameDecoder(void) { SDL_Unsupported(); return NULL; }
+void NET_DestroyActionFrameDecoder(NET_ActionFrameDecoder *decoder) {}
+NET_ActionFrameResult NET_DecodeActionFrame(NET_ActionFrameDecoder *decoder, const void *data, int datalen, NET_ActionFrame *out) { SDL_Unsupported(); return NET_ACTIONFRAME_ERROR; }
 
