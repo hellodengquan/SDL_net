@@ -2,6 +2,25 @@
 #include <SDL3/SDL.h>
 #include <SDL3_net/SDL_net.h>
 
+/* A connected player. The turn-based protocol on top of the byte stream is
+   line-oriented: one command per line, terminated by '\n'. A command may
+   arrive spread across several network updates, so each connection keeps its
+   own assembly buffer; only complete commands are echoed back, to the player
+   that sent them, in the order they arrived. */
+typedef struct Client
+{
+    NET_StreamSocket *streamsocket;
+    char cmd[1024];   /* partial command bytes not yet terminated by '\n' */
+    int cmdlen;
+} Client;
+
+static void DestroyClient(Client *client)
+{
+    SDL_Log("Dropping connection to '%s'", NET_GetAddressString(NET_GetStreamSocketAddress(client->streamsocket)));
+    NET_DestroyStreamSocket(client->streamsocket);
+    SDL_free(client);  /* any half-received command dies with the connection */
+}
+
 int main(int argc, char **argv)
 {
     const char *interface = NULL;
@@ -57,59 +76,95 @@ int main(int argc, char **argv)
         SDL_Log("Failed to create server: %s", SDL_GetError());
     } else {
         SDL_Log("Server is ready! Connect to port %d and send text!", (int) server_port);
-        int num_vsockets = 1;
-        void *vsockets[128];
-        SDL_zeroa(vsockets);
-        vsockets[0] = server;
-        while (NET_WaitUntilInputAvailable(vsockets, num_vsockets, -1) >= 0) {
+        Client *clients[128];
+        int num_clients = 0;
+        SDL_zeroa(clients);
+        void *vsockets[1 + SDL_arraysize(clients)];
+        bool done = false;
+        while (!done) {
+            /* rebuild the wait list each pass: server plus every live client. */
+            int num_vsockets = 0;
+            vsockets[num_vsockets++] = server;
+            for (int i = 0; i < num_clients; i++) {
+                vsockets[num_vsockets++] = clients[i]->streamsocket;
+            }
+
+            if (NET_WaitUntilInputAvailable(vsockets, num_vsockets, -1) < 0) {
+                break;
+            }
+
             NET_StreamSocket *streamsocket = NULL;
             if (!NET_AcceptClient(server, &streamsocket)) {
                 SDL_Log("NET_AcceptClient failed: %s", SDL_GetError());
                 break;
             } else if (streamsocket) { // new connection!
                 SDL_Log("New connection from %s!", NET_GetAddressString(NET_GetStreamSocketAddress(streamsocket)));
-                if (num_vsockets >= (int) (SDL_arraysize(vsockets) - 1)) {
+                if (num_clients >= (int) SDL_arraysize(clients)) {
                     SDL_Log("  (too many connections, though, so dropping immediately.)");
                     NET_DestroyStreamSocket(streamsocket);
                 } else {
-                    if (simulate_failure) {
-                        NET_SimulateStreamPacketLoss(streamsocket, simulate_failure);
+                    Client *client = (Client *) SDL_calloc(1, sizeof (Client));
+                    if (!client) {
+                        NET_DestroyStreamSocket(streamsocket);
+                    } else {
+                        if (simulate_failure) {
+                            NET_SimulateStreamPacketLoss(streamsocket, simulate_failure);
+                        }
+                        client->streamsocket = streamsocket;
+                        client->cmdlen = 0;  /* a new seat always starts with an empty turn */
+                        clients[num_clients++] = client;
                     }
-                    vsockets[num_vsockets++] = streamsocket;
                 }
             }
 
             // see if anything has new stuff.
             char buffer[1024];
-            for (int i = 1; i < num_vsockets; i++) {
+            for (int i = 0; i < num_clients; i++) {
                 bool kill_socket = false;
-                streamsocket = (NET_StreamSocket *) vsockets[i];
-                const int br = NET_ReadFromStreamSocket(streamsocket, buffer, sizeof (buffer));
+                Client *client = clients[i];
+                const int br = NET_ReadFromStreamSocket(client->streamsocket, buffer, sizeof (buffer));
                 if (br < 0) {  // uhoh, socket failed!
                     kill_socket = true;
                 } else if (br > 0) {
-                    const char *addrstr = NET_GetAddressString(NET_GetStreamSocketAddress(streamsocket));
+                    const char *addrstr = NET_GetAddressString(NET_GetStreamSocketAddress(client->streamsocket));
                     SDL_Log("Got %d more bytes from '%s'", br, addrstr);
-                    if (!NET_WriteToStreamSocket(streamsocket, buffer, br)) {
-                        SDL_Log("Failed to echo data back to '%s': %s", addrstr, SDL_GetError());
-                        kill_socket = true;
+
+                    /* Append the new bytes to this connection's partial command,
+                       then echo back each command that is now complete. */
+                    for (int j = 0; j < br; j++) {
+                        const char ch = buffer[j];
+                        if (ch == '\n') {  // end of a command!
+                            client->cmd[client->cmdlen++] = ch;
+                            if (!NET_WriteToStreamSocket(client->streamsocket, client->cmd, client->cmdlen)) {
+                                SDL_Log("Failed to echo command back to '%s': %s", addrstr, SDL_GetError());
+                                kill_socket = true;
+                                break;
+                            }
+                            client->cmdlen = 0;  /* ready for the next command */
+                        } else if (client->cmdlen < (int) (sizeof (client->cmd) - 1)) {
+                            client->cmd[client->cmdlen++] = ch;
+                        } else {  // command too long, drop the partial and start over.
+                            SDL_Log("Command from '%s' is too long, discarding it", addrstr);
+                            client->cmdlen = 0;
+                        }
                     }
                 }
 
                 if (kill_socket) {
-                    SDL_Log("Dropping connection to '%s'", NET_GetAddressString(NET_GetStreamSocketAddress(streamsocket)));
-                    NET_DestroyStreamSocket(streamsocket);
-                    vsockets[i] = NULL;
-                    if (i < (num_vsockets - 1)) {
-                        SDL_memmove(&vsockets[i], &vsockets[i+1], sizeof (vsockets[0]) * ((num_vsockets - i) - 1));
+                    DestroyClient(client);
+                    if (i < (num_clients - 1)) {
+                        SDL_memmove(&clients[i], &clients[i+1], sizeof (clients[0]) * ((num_clients - i) - 1));
                     }
-                    num_vsockets--;
+                    clients[--num_clients] = NULL;
                     i--;
                 }
             }
         }
 
         SDL_Log("Destroying server...");
+        for (int i = 0; i < num_clients; i++) {
+            DestroyClient(clients[i]);
+        }
         NET_DestroyServer(server);
     }
 
@@ -118,4 +173,3 @@ int main(int argc, char **argv)
     SDL_Quit();
     return 0;
 }
-
