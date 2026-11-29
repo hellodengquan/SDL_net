@@ -81,6 +81,7 @@ option(SDLNET_WERROR "Treat warnings as errors" OFF)
 
 option(SDLNET_SAMPLES "Build the SDL3_net sample program(s)" ${SDLNET_SAMPLES_DEFAULT})
 cmake_dependent_option(SDLNET_SAMPLES_INSTALL "Install the SDL3_net sample program(s)" OFF "SDLNET_SAMPLES;SDLNET_INSTALL" OFF)
+option(SDLNET_TESTS "Build the SDL3_net test(s)" ${SDLNET_ROOTPROJECT})
 
 # Save BUILD_SHARED_LIBS variable
 set(SDLNET_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
@@ -364,4 +365,9 @@ if(SDLNET_SAMPLES)
 
     # Build at least one example in C90
     set_property(TARGET get-local-addrs PROPERTY C_STANDARD 90)
+endif()
+
+if(SDLNET_TESTS)
+    enable_testing()
+    add_subdirectory(test)
 endif()
